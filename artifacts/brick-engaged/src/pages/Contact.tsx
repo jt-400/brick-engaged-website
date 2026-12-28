@@ -16,9 +16,10 @@ import {
 } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useSanityDoc } from "@/lib/useSanityDoc";
 import { CONTACT_QUERY } from "@/lib/sanityQueries";
+import { Turnstile, TURNSTILE_SITE_KEY, type TurnstileHandle } from "@/components/Turnstile";
 
 interface ContactData { title?: string; subtitle?: string; introCopy?: string }
 
@@ -33,6 +34,11 @@ export default function Contact() {
   const [isSubmitted, setIsSubmitted] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  // Spam checks (see api/contact.ts): time on page + a field only bots fill in.
+  const loadedAt = useRef(Date.now());
+  const honeypot = useRef<HTMLInputElement>(null);
+  const turnstile = useRef<TurnstileHandle>(null);
+  const [turnstileToken, setTurnstileToken] = useState("");
   const { data } = useSanityDoc<ContactData>("contactPage", CONTACT_QUERY);
 
   const form = useForm<z.infer<typeof formSchema>>({
@@ -41,16 +47,28 @@ export default function Contact() {
   });
 
   async function onSubmit(values: z.infer<typeof formSchema>) {
+    if (TURNSTILE_SITE_KEY && !turnstileToken) {
+      setSubmitError("Please tick the \"Verify you are human\" box first.");
+      return;
+    }
     setSubmitting(true);
     setSubmitError(null);
     try {
       const res = await fetch("/api/contact", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(values),
+        body: JSON.stringify({
+          ...values,
+          website: honeypot.current?.value ?? "",
+          elapsedMs: Date.now() - loadedAt.current,
+          turnstileToken,
+        }),
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
+        if (body.error === "verification_failed") {
+          throw new Error("We couldn't confirm you're human. Please tick the box again and resend.");
+        }
         throw new Error(body.error ?? `HTTP ${res.status}`);
       }
       setIsSubmitted(true);
@@ -58,6 +76,8 @@ export default function Contact() {
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : "Something went wrong — please try again or email info@brickengaged.org directly.");
     } finally {
+      // Each verification can only be used once, so get a fresh one.
+      turnstile.current?.reset();
       setSubmitting(false);
     }
   }
@@ -180,6 +200,10 @@ export default function Contact() {
               ) : (
                 <Form {...form}>
                   <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
+                    <div aria-hidden="true" style={{ position: "absolute", left: "-10000px", width: 1, height: 1, overflow: "hidden" }}>
+                      <label htmlFor="website">Website</label>
+                      <input ref={honeypot} id="website" name="website" type="text" tabIndex={-1} autoComplete="off" />
+                    </div>
                     <FormField
                       control={form.control}
                       name="name"
@@ -249,6 +273,7 @@ export default function Contact() {
                         </FormItem>
                       )}
                     />
+                    <Turnstile ref={turnstile} onToken={setTurnstileToken} />
                     {submitError && (
                       <div className="rounded-lg bg-red-50 border border-red-200 text-red-800 text-sm font-medium p-3">
                         {submitError}

@@ -1,20 +1,29 @@
 // POST /api/contact
 //
-// Contact form submission handler. Validates the payload, emails info@ (via
-// ADMIN_NOTIFY_EMAIL) with the message, and optionally sends the visitor a
-// short "we got your note" auto-reply.
+// Contact form submission handler. Validates the payload and emails info@
+// (via ADMIN_NOTIFY_EMAIL) with the message. No auto-reply to the visitor:
+// bots typed random addresses into the form and we were emailing strangers.
 //
-// Rate limiting: none for now — Brevo will drop obvious spam and Vercel's
-// per-function limits catch anything abusive. Add a token bucket per IP if
-// spam becomes a real problem.
+// Spam defences (any hit is dropped silently with a normal 200 so bots
+// can't tell they were blocked; each drop is logged as "[contact] dropped"):
+//   1. Honeypot: `website` is a hidden field people never see or fill in.
+//   2. Timing: the page sends `elapsedMs` since the form loaded. Missing
+//      (posted straight to the API, skipping the page) or under 3s = bot.
+//   3. Per-IP limit: 3 sends per 10 minutes, per warm function instance.
+//   4. Cloudflare Turnstile ("Verify you are human"). A failed check returns
+//      400 verification_failed so a real person sees why. Skipped while
+//      TURNSTILE_SECRET_KEY is unset; set it together with the site's
+//      VITE_TURNSTILE_SITE_KEY.
 
 import { sendEmail } from "./_lib/email";
 
 const ADMIN_EMAIL = process.env.ADMIN_NOTIFY_EMAIL ?? "";
+const TURNSTILE_SECRET = process.env.TURNSTILE_SECRET_KEY ?? "";
 
 type ReqLike = {
   method?: string;
   body?: unknown;
+  headers?: Record<string, string | string[] | undefined>;
 };
 type ResLike = {
   setHeader: (k: string, v: string) => void;
@@ -27,6 +36,44 @@ interface Payload {
   email?: string;
   subject?: string;
   message?: string;
+  website?: string;
+  elapsedMs?: number;
+  turnstileToken?: string;
+}
+
+const MIN_ELAPSED_MS = 3_000;
+const RATE_WINDOW_MS = 10 * 60_000;
+const RATE_MAX = 3;
+const recentByIp = new Map<string, number[]>();
+
+function rateLimited(ip: string) {
+  const now = Date.now();
+  const hits = (recentByIp.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  hits.push(now);
+  recentByIp.set(ip, hits);
+  return hits.length > RATE_MAX;
+}
+
+async function turnstilePassed(token: string, ip: string) {
+  if (!token) return false;
+  try {
+    const r = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ secret: TURNSTILE_SECRET, response: token, remoteip: ip }),
+    });
+    const data = (await r.json()) as { success?: boolean };
+    return data.success === true;
+  } catch (err) {
+    console.error("[contact] turnstile verify request failed", err);
+    return false;
+  }
+}
+
+function clientIp(req: ReqLike) {
+  const fwd = req.headers?.["x-forwarded-for"];
+  const first = (Array.isArray(fwd) ? fwd[0] : fwd)?.split(",")[0]?.trim();
+  return first || "unknown";
 }
 
 export default async function handler(req: ReqLike, res: ResLike) {
@@ -45,6 +92,27 @@ export default async function handler(req: ReqLike, res: ResLike) {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: "email_invalid" });
   if (!subject || subject.length < 2) return res.status(400).json({ error: "subject_required" });
   if (!message || message.length < 10) return res.status(400).json({ error: "message_too_short" });
+
+  // Spam checks run after validation so bots see the same errors as people.
+  const ip = clientIp(req);
+  const elapsed = Number(p.elapsedMs);
+  const dropReason = String(p.website ?? "").trim()
+    ? "honeypot"
+    : !Number.isFinite(elapsed) || elapsed < MIN_ELAPSED_MS
+      ? "too_fast_or_no_page"
+      : rateLimited(ip)
+        ? "rate_limited"
+        : null;
+  if (dropReason) {
+    console.warn(`[contact] dropped (${dropReason})`, { ip, email, subject: subject.slice(0, 80) });
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(200).json({ ok: true });
+  }
+
+  if (TURNSTILE_SECRET && !(await turnstilePassed(String(p.turnstileToken ?? ""), ip))) {
+    console.warn("[contact] dropped (turnstile_failed)", { ip, email, subject: subject.slice(0, 80) });
+    return res.status(400).json({ error: "verification_failed" });
+  }
 
   if (!ADMIN_EMAIL) {
     console.error("[contact] ADMIN_NOTIFY_EMAIL not configured — dropping submission on the floor");
@@ -114,65 +182,8 @@ export default async function handler(req: ReqLike, res: ResLike) {
     return res.status(500).json({ error: "send_failed" });
   }
 
-  // 2. Best-effort auto-reply to the visitor. Failures here don't block success.
-  try {
-    await sendEmail({
-      to: email,
-      subject: "We got your message — Brick Engaged",
-      html: buildAutoreplyHtml(name),
-      text: buildAutoreplyText(name),
-    });
-  } catch (err) {
-    console.error("[contact] visitor auto-reply failed (non-fatal)", err);
-  }
-
   res.setHeader("Cache-Control", "no-store");
   return res.status(200).json({ ok: true });
-}
-
-function buildAutoreplyHtml(name: string) {
-  return `
-<!doctype html>
-<html>
-  <body style="margin:0;padding:0;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a;">
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc;padding:32px 16px;">
-      <tr>
-        <td align="center">
-          <table role="presentation" width="560" cellspacing="0" cellpadding="0" style="background:#ffffff;border-radius:18px;overflow:hidden;border:1px solid #e2e8f0;">
-            <tr>
-              <td style="background:#1E293B;padding:26px 32px;color:#ffffff;">
-                <div style="font-size:12px;letter-spacing:.15em;text-transform:uppercase;opacity:.7;font-weight:700;">Message received</div>
-                <div style="font-size:24px;font-weight:900;margin-top:6px;letter-spacing:-.02em;">Brick Engaged</div>
-              </td>
-            </tr>
-            <tr>
-              <td style="padding:24px 32px;font-size:16px;line-height:1.6;">
-                <p style="margin:0 0 12px;">Hi ${escape(name)},</p>
-                <p style="margin:0 0 12px;">Thanks for reaching out. Dan reads every message himself and usually replies within a day or two.</p>
-                <p style="margin:0 0 12px;">If it's urgent, you can text him on <a href="tel:0212700301" style="color:#1E293B;">021 270 0301</a>.</p>
-                <p style="margin:0;">Chat soon,<br>— Brick Engaged</p>
-              </td>
-            </tr>
-          </table>
-          <p style="margin:14px 0 0;font-size:11px;color:#94a3b8;">This is an automated reply. To follow up, just reply to this email.</p>
-        </td>
-      </tr>
-    </table>
-  </body>
-</html>`;
-}
-
-function buildAutoreplyText(name: string) {
-  return [
-    `Hi ${name},`,
-    ``,
-    `Thanks for reaching out. Dan reads every message himself and usually replies within a day or two.`,
-    ``,
-    `If it's urgent, text him on 021 270 0301.`,
-    ``,
-    `Chat soon,`,
-    `— Brick Engaged`,
-  ].join("\n");
 }
 
 function escape(s: string) {
